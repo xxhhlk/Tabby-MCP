@@ -1,4 +1,4 @@
-import { Injectable, Injector } from '@angular/core';
+import { ApplicationRef, Injectable, Injector, NgZone } from '@angular/core';
 import { AppService, BaseTabComponent, ConfigService, SplitTabComponent, ProfilesService } from 'tabby-core';
 import { BaseTerminalTabComponent } from 'tabby-terminal';
 import { z } from 'zod';
@@ -26,10 +26,29 @@ export class TabManagementToolCategory extends BaseToolCategory {
         logger: McpLoggerService,
         private config: ConfigService,
         private profilesService: ProfilesService,
-        private injector: Injector
+        private injector: Injector,
+        private ngZone: NgZone,
+        private appRef: ApplicationRef
     ) {
         super(logger);
         this.initializeTools();
+    }
+
+    /**
+     * Force a change detection pass.
+     *
+     * MCP tool handlers run on the Node/Express event loop inside the renderer,
+     * i.e. OUTSIDE the Angular zone. Mutating `app.tabs` there does not schedule
+     * change detection, so the new tab's component (and therefore its terminal
+     * frontend, which is what creates the SSH session) is only instantiated on
+     * the next unrelated zone event - measured at 8-16s on a busy instance.
+     */
+    private flushUi(): void {
+        try {
+            this.ngZone.run(() => this.appRef.tick());
+        } catch (e) {
+            this.logger.debug(`[ui] change detection flush failed: ${(e as any)?.message ?? e}`);
+        }
     }
 
     // Lazy-resolve TerminalToolCategory via Injector to break the circular constructor
@@ -390,8 +409,16 @@ export class TabManagementToolCategory extends BaseToolCategory {
     ): Promise<any> {
         const timeout = params?.timeout ?? 30000;
 
+        // Phase marks for connect timing. `start` is taken before the tab is
+        // created so every mark doubles as a delta from the request, which is
+        // what tells a slow KEX apart from a slow auth (or from a tab whose
+        // frontend never got attached).
+        const marks: Record<string, number> = { start: Date.now() };
+
         this.logger.info(`[${sourceLabel}] Opening profile: ${profile.name} (type: ${profile.type})`);
         const tab = await this.profilesService.openNewTabForProfile(profile);
+        marks.tabCreated = Date.now();
+        this.flushUi();
 
         if (!tab) {
             this.logger.error(`[${sourceLabel}] Failed to open profile: ${profile.name}`);
@@ -424,70 +451,65 @@ export class TabManagementToolCategory extends BaseToolCategory {
         if (waitForReady) {
             const timing = this.config.store.mcp?.timing || {};
             const sessionPollInterval = timing.sessionPollInterval ?? 200;
-            const sessionStableChecks = timing.sessionStableChecks ?? 5;
-
-            const startTime = Date.now();
-            let tabReady = false;
-            let sshConnected = false;
-            let lastBufferLength = 0;
-            let stableCount = 0;
 
             this.logger.debug(`[${sourceLabel}] Waiting for ready (isSSH=${isSSH}, timeout=${timeout}ms)`);
+            const firstPass = await this.pollForSessionReady(tab, isSSH, timeout, sessionPollInterval, undefined, marks);
 
-            while (Date.now() - startTime < timeout) {
-                const tabAny = tab as any;
-                const frontendReady = tabAny.frontend !== undefined;
-                const sessionReady = tabAny.sessionReady === true;
-                const sessionOpen = tabAny.session?.open === true;
+            let tabReady = firstPass.tabReady;
+            let sshConnected = firstPass.sshConnected;
+            const elapsed = firstPass.elapsed;
+            let recovery: { attempted: boolean; reactivated: number; waitedMs: number; recovered: boolean } | undefined;
 
-                if (isSSH) {
-                    const sshSession = tabAny.sshSession;
-                    if (sshSession && sshSession.open === true) {
-                        sshConnected = true;
-                        tabReady = true;
-                        this.logger.info(`[${sourceLabel}] SSH session connected: ${profile.name}`);
-                        break;
-                    }
-                } else {
-                    if (sessionOpen || (frontendReady && sessionReady)) {
-                        tabReady = true;
-                        break;
-                    }
-                }
+            if (!(isSSH ? (tabReady && sshConnected) : tabReady)) {
+                // The tab exists but its session never appeared. Two causes:
+                //  - cold-tab race: the tab body is created after AppService has
+                //    already emitted `focused`, so BaseTerminalTabComponent waits
+                //    for a focus event that never comes again, never attaches its
+                //    frontend, and therefore never creates the session.
+                //  - a connect that is still in flight (slow auth, stalled TCP).
+                // Re-emitting `focused` is safe for both: it never reconnects and
+                // never opens a second connection, it only re-runs the attach
+                // path that Tabby skipped.
+                const recoveryTimeout = Math.min(timeout, timing.openProfileRecoveryTimeout ?? 15000);
+                let lastReactivate = 0;
+                let reactivated = 0;
 
-                let bufferLength = 0;
-                try {
-                    const xterm = tabAny.frontend?.xterm;
-                    if (xterm?.buffer?.active) {
-                        bufferLength = xterm.buffer.active.length;
-                    }
-                } catch (e) {
-                    // Ignore buffer access errors
-                }
+                this.logger.warn(`[${sourceLabel}] Not ready after ${elapsed}ms - attempting frontend recovery for ${recoveryTimeout}ms`);
 
-                if (!isSSH) {
-                    if (bufferLength > 0 && bufferLength === lastBufferLength) {
-                        stableCount++;
-                        if (stableCount >= sessionStableChecks) {
-                            tabReady = true;
-                            break;
+                const recoveryPass = await this.pollForSessionReady(
+                    tab,
+                    isSSH,
+                    recoveryTimeout,
+                    sessionPollInterval,
+                    () => {
+                        const tabAny = tab as any;
+                        if (!tabAny.frontend && Date.now() - lastReactivate > 1500) {
+                            lastReactivate = Date.now();
+                            reactivated++;
+                            this.logger.warn(`[${sourceLabel}] Tab has no frontend - re-emitting focus (attempt ${reactivated})`);
+                            this.ngZone.run(() => {
+                                this.app.selectTab(topLevelTab);
+                                this.appRef.tick();
+                            });
                         }
-                    } else {
-                        stableCount = 0;
-                        lastBufferLength = bufferLength;
-                    }
-                } else if (bufferLength !== lastBufferLength) {
-                    lastBufferLength = bufferLength;
-                    this.logger.debug(`[${sourceLabel}] SSH buffer activity: ${bufferLength} chars`);
-                }
+                    },
+                    marks
+                );
 
-                await new Promise(resolve => setTimeout(resolve, sessionPollInterval));
+                tabReady = tabReady || recoveryPass.tabReady;
+                sshConnected = sshConnected || recoveryPass.sshConnected;
+                recovery = {
+                    attempted: true,
+                    reactivated,
+                    waitedMs: recoveryPass.elapsed,
+                    recovered: isSSH ? (tabReady && sshConnected) : tabReady
+                };
             }
 
-            const elapsed = Date.now() - startTime;
             const ready = isSSH ? (tabReady && sshConnected) : tabReady;
+            const timings = this.buildTimings(marks);
 
-            this.logger.info(`[${sourceLabel}] Profile opened: ${profile.name} (tabReady=${tabReady}, sshConnected=${sshConnected}, ready=${ready}, elapsed=${elapsed}ms)`);
+            this.logger.info(`[${sourceLabel}] Profile opened: ${profile.name} (tabReady=${tabReady}, sshConnected=${sshConnected}, ready=${ready}, elapsed=${elapsed}ms, recovery=${recovery ? JSON.stringify(recovery) : 'none'}, timings=${JSON.stringify(timings)})`);
 
             return {
                 content: [{
@@ -503,6 +525,8 @@ export class TabManagementToolCategory extends BaseToolCategory {
                         sshConnected: isSSH ? sshConnected : undefined,
                         ready,
                         elapsed: `${elapsed}ms`,
+                        recovery,
+                        timings,
                         message: ready
                             ? `Profile ready: ${profile.name}`
                             : tabReady && !sshConnected
@@ -510,7 +534,7 @@ export class TabManagementToolCategory extends BaseToolCategory {
                                 : `Profile opened but not fully ready: ${profile.name}`,
                         hint: ready
                             ? 'Use sessionId with exec_command, SFTP tools, etc.'
-                            : 'Session may not be fully connected. Check sshConnected status.'
+                            : 'Do NOT open another tab. Call exec_command with this sessionId/tabId: it activates the tab, waits for the connection and reconnects when needed.'
                     })
                 }]
             };
@@ -536,6 +560,221 @@ export class TabManagementToolCategory extends BaseToolCategory {
                 })
             }]
         };
+    }
+
+    /**
+     * Poll a freshly opened tab until its session is usable.
+     *
+     * SSH tabs are ready when `sshSession.open` flips to true; other terminals
+     * are ready when the session reports open or the frontend has drawn a
+     * stable buffer. `onTick` runs once per poll so callers can re-emit focus
+     * on a tab whose frontend never got attached.
+     */
+    private async pollForSessionReady(
+        tab: any,
+        isSSH: boolean,
+        timeoutMs: number,
+        pollInterval: number,
+        onTick?: () => void,
+        marks?: Record<string, number>
+    ): Promise<{ tabReady: boolean; sshConnected: boolean; elapsed: number }> {
+        const sessionStableChecks = this.config.store.mcp?.timing?.sessionStableChecks ?? 5;
+        const startTime = Date.now();
+
+        let tabReady = false;
+        let sshConnected = false;
+        let lastBufferLength = 0;
+        let stableCount = 0;
+
+        while (Date.now() - startTime < timeoutMs) {
+            onTick?.();
+            if (marks) {
+                this.recordTabPhase(tab, marks);
+            }
+
+            const tabAny = tab as any;
+            const frontendReady = tabAny.frontend !== undefined;
+            const sessionReady = tabAny.sessionReady === true;
+            const sessionOpen = tabAny.session?.open === true;
+
+            if (isSSH) {
+                const sshSession = tabAny.sshSession;
+                if (sshSession && sshSession.open === true) {
+                    sshConnected = true;
+                    tabReady = true;
+                    break;
+                }
+            } else if (sessionOpen || (frontendReady && sessionReady)) {
+                tabReady = true;
+                break;
+            }
+
+            let bufferLength = 0;
+            try {
+                const xterm = tabAny.frontend?.xterm;
+                if (xterm?.buffer?.active) {
+                    bufferLength = xterm.buffer.active.length;
+                }
+            } catch (e) {
+                // Ignore buffer access errors
+            }
+
+            if (!isSSH) {
+                if (bufferLength > 0 && bufferLength === lastBufferLength) {
+                    stableCount++;
+                    if (stableCount >= sessionStableChecks) {
+                        tabReady = true;
+                        break;
+                    }
+                } else {
+                    stableCount = 0;
+                    lastBufferLength = bufferLength;
+                }
+            } else if (bufferLength !== lastBufferLength) {
+                lastBufferLength = bufferLength;
+            }
+
+            await new Promise(resolve => setTimeout(resolve, pollInterval));
+        }
+
+        return { tabReady, sshConnected, elapsed: Date.now() - startTime };
+    }
+
+    /** ssh2 clients already instrumented, so a tab is never hooked twice. */
+    private sshTimingHooked = new WeakSet<object>();
+
+    /** Record the first time each connect phase becomes observable. */
+    private recordTabPhase(tab: any, marks: Record<string, number>): void {
+        const now = Date.now();
+        if (marks.frontend === undefined && tab.frontend) {
+            marks.frontend = now;
+        }
+        if (marks.session === undefined && tab.session) {
+            marks.session = now;
+        }
+        if (marks.sshSession === undefined && tab.sshSession) {
+            marks.sshSession = now;
+        }
+        if (marks.open === undefined && tab.sshSession?.open === true) {
+            marks.open = now;
+        }
+        // hostVerifier() logs the fingerprint to the terminal during key
+        // exchange, so its appearance in the buffer marks the end of KEX even
+        // when the ssh2 client cannot be instrumented.
+        if (marks.handshake === undefined && this.bufferContains(tab, 'Host key fingerprint')) {
+            marks.handshake = now;
+        }
+        try {
+            this.hookSshClient(tab.session, marks);
+        } catch (e) {
+            this.logger.debug(`[ssh-timing] client hook unavailable: ${(e as any)?.message ?? e}`);
+        }
+    }
+
+    /** True when the last `lines` rows of the terminal buffer contain `needle`. */
+    private bufferContains(tab: any, needle: string, lines = 30): boolean {
+        try {
+            const buffer = tab.frontend?.xterm?.buffer?.active;
+            if (!buffer) {
+                return false;
+            }
+            const start = Math.max(0, buffer.length - lines);
+            for (let i = start; i < buffer.length; i++) {
+                const text = buffer.getLine(i)?.translateToString(true);
+                if (text && text.includes(needle)) {
+                    return true;
+                }
+            }
+        } catch (e) {
+            // Ignore buffer access errors
+        }
+        return false;
+    }
+
+    /**
+     * Attach timing listeners to the ssh2 client of an SSH session.
+     *
+     * `session.ssh` only exists once SSHSession.start() has been called, so this
+     * is re-tried on every poll until the client appears. The events split the
+     * part of a slow connect that belongs to key exchange (`handshake`) from the
+     * part that belongs to authentication (`ready`).
+     */
+    private hookSshClient(session: any, marks: Record<string, number>): void {
+        const client = session?.ssh;
+        if (!client || typeof client.on !== 'function' || this.sshTimingHooked.has(client)) {
+            return;
+        }
+        this.sshTimingHooked.add(client);
+
+        const mark = (name: string, detail?: any) => {
+            if (marks[name] === undefined) {
+                marks[name] = Date.now();
+            }
+            this.logger.info(
+                `[ssh-timing] ${name} at +${marks[name] - marks.start}ms` +
+                (detail !== undefined ? ` ${JSON.stringify(detail)}` : '')
+            );
+        };
+
+        client.on('handshake', (negotiated: any) => mark('handshake', negotiated));
+        client.on('ready', () => mark('authReady'));
+        client.on('greeting', () => mark('greeting'));
+        client.on('banner', (banner: any) => mark('banner', typeof banner === 'string' ? banner.slice(0, 80) : undefined));
+        client.on('keyboard-interactive', () => mark('keyboardInteractive'));
+        client.on('error', (error: any) => {
+            this.logger.warn(`[ssh-timing] ssh2 error at +${Date.now() - marks.start}ms: ${error?.message ?? error}`);
+        });
+    }
+
+    /**
+     * Turn phase marks into milliseconds. `kex` (handshake - session) and `auth`
+     * (ready - handshake) are the two numbers that identify a slow connect.
+     */
+    private buildTimings(marks: Record<string, number>): Record<string, number> | undefined {
+        const rel = (name: string) => (marks[name] === undefined ? undefined : marks[name] - marks.start);
+        const tabCreated = rel('tabCreated');
+        const frontend = rel('frontend');
+        const session = rel('session');
+        const handshake = rel('handshake');
+        const auth = rel('authReady');
+        const open = rel('open');
+
+        const timings: Record<string, number> = {};
+        if (tabCreated !== undefined) {
+            timings.toTabCreated = tabCreated;
+        }
+        if (frontend !== undefined) {
+            timings.toFrontend = frontend;
+        }
+        if (tabCreated !== undefined && frontend !== undefined) {
+            timings.render = frontend - tabCreated;
+        }
+        if (session !== undefined) {
+            timings.toSession = session;
+        }
+        if (frontend !== undefined && session !== undefined) {
+            timings.attach = session - frontend;
+        }
+        if (handshake !== undefined) {
+            timings.toHandshake = handshake;
+        }
+        if (session !== undefined && handshake !== undefined) {
+            timings.kex = handshake - session;
+        }
+        if (auth !== undefined) {
+            timings.toAuth = auth;
+        }
+        if (handshake !== undefined && auth !== undefined) {
+            timings.auth = auth - handshake;
+        }
+        if (open !== undefined) {
+            timings.toOpen = open;
+        }
+        if (auth !== undefined && open !== undefined) {
+            timings.openChannel = open - auth;
+        }
+
+        return Object.keys(timings).length ? timings : undefined;
     }
 
     private createListTabsTool(): McpTool {
