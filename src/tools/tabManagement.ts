@@ -51,6 +51,17 @@ export class TabManagementToolCategory extends BaseToolCategory {
         }
     }
 
+    /**
+     * Run a tab mutation inside the Angular zone, then flush change detection.
+     * Every tab tool goes through this: without it the app state changes but the
+     * UI never repaints, which reads as "Tabby froze" until the next click.
+     */
+    private async ui<T>(action: () => T | Promise<T>): Promise<T> {
+        const result = await this.ngZone.run(() => action());
+        this.flushUi();
+        return result;
+    }
+
     // Lazy-resolve TerminalToolCategory via Injector to break the circular constructor
     // dependency between the two categories. forwardRef only fixes declaration order,
     // NOT constructor-level cycles: the instance injected during construction ends up
@@ -509,6 +520,15 @@ export class TabManagementToolCategory extends BaseToolCategory {
             const ready = isSSH ? (tabReady && sshConnected) : tabReady;
             const timings = this.buildTimings(marks);
 
+            if (ready) {
+                // The connect finishes after the tab body already exists, and
+                // Tabby flips the tab's connection state asynchronously. Without
+                // a second pass the header can stay on the "not connected" colour
+                // while the shell is already usable.
+                this.flushUi();
+                setTimeout(() => this.flushUi(), 300);
+            }
+
             this.logger.info(`[${sourceLabel}] Profile opened: ${profile.name} (tabReady=${tabReady}, sshConnected=${sshConnected}, ready=${ready}, elapsed=${elapsed}ms, recovery=${recovery ? JSON.stringify(recovery) : 'none'}, timings=${JSON.stringify(timings)})`);
 
             return {
@@ -840,7 +860,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
                     };
                 }
 
-                this.app.selectTab(tab);
+                await this.ui(() => this.app.selectTab(tab));
                 const tabId = this.getOrCreateTabId(tab);
 
                 this.logger.info(`Selected tab: ${tab.title}`);
@@ -883,7 +903,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
 
                 const closedTitle = tab.title;
                 const closedTabId = this.getOrCreateTabId(tab);
-                await this.app.closeTab(tab, !force);
+                await this.ui(() => this.app.closeTab(tab!, !force));
 
                 this.logger.info(`Closed tab: ${closedTitle}`);
                 return {
@@ -900,7 +920,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
             schema: z.object({}),
             handler: async () => {
                 const count = this.app.tabs.length;
-                const success = await this.app.closeAllTabs();
+                const success = await this.ui(() => this.app.closeAllTabs());
 
                 if (success) {
                     this.logger.info(`Closed all ${count} tabs`);
@@ -944,7 +964,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
                     };
                 }
 
-                const newTab = await this.app.duplicateTab(tab);
+                const newTab = await this.ui(() => this.app.duplicateTab(tab!));
 
                 if (newTab) {
                     this.logger.info(`Duplicated tab: ${tab.title}`);
@@ -966,7 +986,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
             description: 'Switch to the next tab',
             schema: z.object({}),
             handler: async () => {
-                this.app.nextTab();
+                await this.ui(() => this.app.nextTab());
                 const currentTab = this.app.activeTab;
 
                 this.logger.info(`Switched to next tab: ${currentTab?.title}`);
@@ -983,7 +1003,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
             description: 'Switch to the previous tab',
             schema: z.object({}),
             handler: async () => {
-                this.app.previousTab();
+                await this.ui(() => this.app.previousTab());
                 const currentTab = this.app.activeTab;
 
                 this.logger.info(`Switched to previous tab: ${currentTab?.title}`);
@@ -1000,7 +1020,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
             description: 'Move the active tab to the left',
             schema: z.object({}),
             handler: async () => {
-                this.app.moveSelectedTabLeft();
+                await this.ui(() => this.app.moveSelectedTabLeft());
                 const currentTab = this.app.activeTab;
                 const index = currentTab ? this.app.tabs.indexOf(currentTab) : -1;
 
@@ -1018,7 +1038,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
             description: 'Move the active tab to the right',
             schema: z.object({}),
             handler: async () => {
-                this.app.moveSelectedTabRight();
+                await this.ui(() => this.app.moveSelectedTabRight());
                 const currentTab = this.app.activeTab;
                 const index = currentTab ? this.app.tabs.indexOf(currentTab) : -1;
 
@@ -1036,7 +1056,7 @@ Tab targeting: tabId (stable, recommended) > sessionId (stable, interchangeable)
             description: 'Reopen the last closed tab',
             schema: z.object({}),
             handler: async () => {
-                const tab = await this.app.reopenLastTab();
+                const tab = await this.ui(() => this.app.reopenLastTab());
 
                 if (tab) {
                     this.logger.info(`Reopened tab: ${tab.title}`);
@@ -1375,7 +1395,7 @@ The active tab must be inside a SplitTabComponent, or be a terminal that can be 
                         const focusedPane = splitTab.getFocusedTab();
 
                         if (focusedPane) {
-                            const newTab = await (splitTab as any).splitTab(focusedPane, splitDir);
+                            const newTab = await this.ui(() => (splitTab as any).splitTab(focusedPane, splitDir));
                             if (newTab) {
                                 this.logger.info(`Split pane ${splitDir} in SplitTabComponent`);
                                 return {
@@ -1396,7 +1416,7 @@ The active tab must be inside a SplitTabComponent, or be a terminal that can be 
                     const parent = this.app.getParentTab(activeTab);
                     if (parent && parent instanceof SplitTabComponent) {
                         const splitTab = parent as SplitTabComponent;
-                        const newTab = await (splitTab as any).splitTab(activeTab, splitDir);
+                        const newTab = await this.ui(() => (splitTab as any).splitTab(activeTab, splitDir));
                         if (newTab) {
                             this.logger.info(`Split tab ${splitDir} (parent is SplitTabComponent)`);
                             return {
@@ -1414,7 +1434,7 @@ The active tab must be inside a SplitTabComponent, or be a terminal that can be 
 
                     // Current tab is not in a split - duplicate and explain
                     // This is the fallback for tabs that are not yet in a SplitTabComponent
-                    const newTab = await this.app.duplicateTab(activeTab);
+                    const newTab = await this.ui(() => this.app.duplicateTab(activeTab));
                     if (newTab) {
                         this.logger.info(`Created new tab (split not available for this tab type)`);
                         return {
